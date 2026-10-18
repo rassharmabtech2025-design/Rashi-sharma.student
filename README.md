@@ -2,7 +2,7 @@
 
 SmartPark is a standalone browser prototype for parking occupancy and vehicle-safety workflows. It has no build step, backend, package installation, or internet connection requirement.
 
-Author: Rashi Sharma
+Author: Rashi Sharma, a curious learner
 
 ## Share and run on another PC
 
