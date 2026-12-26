@@ -1,0 +1,1 @@
+{"services":[{"type":"web","name":"hand-gesture-studio","runtime":"python","rootDir":"hand-gesture-studio","plan":"free","buildCommand":"pip install -r requirements-mobile.txt","startCommand":"python mobile_app.py","healthCheckPath":"/","envVars":[{"key":"PYTHON_VERSION","value":"3.13.3"}]}]}
