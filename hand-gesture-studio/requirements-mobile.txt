@@ -1,0 +1,4 @@
+gradio==6.34.0
+h5py
+mediapipe==0.10.35
+numpy
