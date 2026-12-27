@@ -9,16 +9,21 @@ import numpy as np
 
 from hand_detection import HandDetector
 from dashboard import (
+    discard_sentence_recording,
     start_sentence_recording,
     stop_sentence_recording,
     stream_sentence_frame,
 )
 from sentence_model import (
     MINIMUM_CLIPS_PER_SENTENCE,
+    MINIMUM_CLIPS_PER_MOVING_SIGN,
+    moving_sign_clip_counts,
     sentence_clip_counts,
     sentence_directory_name,
     resample_sequence,
+    save_moving_sign_clip,
     save_sentence_clip,
+    train_moving_sign_model,
     train_sentence_model,
 )
 
@@ -35,6 +40,7 @@ class SentenceModelTests(unittest.TestCase):
         self.assertEqual(len(state["frames"]), 1)
         self.assertEqual(state["frames"][0].shape, (240, 320, 3))
         self.assertIn("1 frames", status)
+        discard_sentence_recording()
 
     def test_resample_sequence_keeps_first_and_last_frames(self):
         sequence = np.array([[1.0], [2.0], [3.0]], dtype=np.float32)
@@ -70,6 +76,38 @@ class SentenceModelTests(unittest.TestCase):
             with open(annotation_path, "r", encoding="utf-8") as annotation_file:
                 annotation = json.load(annotation_file)
             self.assertEqual(annotation["sentence"], "नमस्ते दुनिया")
+
+    def test_moving_sign_clips_have_separate_labels_and_training_data(self):
+        frames = [np.zeros((240, 320, 3), dtype=np.uint8) for _ in range(3)]
+        with tempfile.TemporaryDirectory() as dataset_dir:
+            video_path = save_moving_sign_clip(
+                frames,
+                "wave",
+                dataset_dir=dataset_dir,
+            )
+            annotation_path = os.path.splitext(video_path)[0] + ".json"
+            with open(annotation_path, "r", encoding="utf-8") as annotation_file:
+                annotation = json.load(annotation_file)
+
+            self.assertEqual(annotation["sign"], "wave")
+            self.assertNotIn("sentence", annotation)
+            self.assertEqual(moving_sign_clip_counts(dataset_dir), {"wave": 1})
+
+            for label_index, label in enumerate(("wave", "point")):
+                label_dir = os.path.join(dataset_dir, f"moving-{label_index}")
+                os.makedirs(label_dir)
+                for clip_index in range(MINIMUM_CLIPS_PER_MOVING_SIGN - 1):
+                    video_name = f"clip-{clip_index}.avi"
+                    with open(os.path.join(label_dir, video_name), "wb"):
+                        pass
+                    with open(
+                        os.path.join(label_dir, f"clip-{clip_index}.json"),
+                        "w",
+                        encoding="utf-8",
+                    ) as annotation_file:
+                        json.dump({"sign": label, "video": video_name}, annotation_file)
+            with self.assertRaisesRegex(RuntimeError, "moving sign"):
+                train_moving_sign_model(dataset_dir=dataset_dir)
 
     def test_training_refuses_sentence_labels_below_clip_minimum(self):
         with tempfile.TemporaryDirectory() as dataset_dir:

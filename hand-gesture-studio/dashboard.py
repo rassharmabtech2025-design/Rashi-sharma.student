@@ -18,13 +18,20 @@ from text_to_speech import speak
 from sentence_model import (
     CAPTURE_FPS,
     MINIMUM_CLIPS_PER_SENTENCE,
+    MINIMUM_CLIPS_PER_MOVING_SIGN,
     MODEL_PATH as SENTENCE_MODEL_PATH,
     LABELS_PATH as SENTENCE_LABELS_PATH,
     SENTENCE_DATASET_DIR,
+    MOVING_SIGN_DATASET_DIR,
+    MOVING_SIGN_MODEL_PATH,
+    MOVING_SIGN_LABELS_PATH,
+    moving_sign_clip_counts,
     SEQUENCE_LENGTH,
     resample_sequence,
+    save_moving_sign_clip as persist_moving_sign_clip,
     save_sentence_clip as persist_sentence_clip,
     sentence_clip_counts,
+    train_moving_sign_model,
     train_sentence_model,
 )
 from train_model import IMAGE_EXTENSIONS, MINIMUM_SAMPLES_PER_LABEL, train
@@ -43,16 +50,19 @@ _engine_errors = {}
 _engine_lock = threading.Lock()
 _hand_detector = None
 _sentence_engines = {}
+_moving_sign_engines = {}
 _training_lock = threading.Lock()
 _recording_lock = threading.Lock()
 _workspace_lock = threading.Lock()
-_active_sentence_recording = None
+_active_clip_recording = None
 MAX_SENTENCE_RECORDING_FRAMES = 60
 SENTENCE_CAMERA_SIZE = (320, 240)
 MAX_STATIC_LABELS = 12
 MAX_SAMPLES_PER_LABEL = 200
 MAX_SENTENCE_LABELS = 8
 MAX_CLIPS_PER_SENTENCE = 40
+MAX_MOVING_SIGN_LABELS = 12
+MAX_CLIPS_PER_MOVING_SIGN = 40
 MAX_ACTIVE_WORKSPACES = 10
 MAX_WORKSPACE_BYTES = 50 * 1024 * 1024
 DASHBOARD_CSS = """
@@ -105,6 +115,9 @@ def workspace_paths(request=None):
             "labels": SESSION_LABELS_PATH,
             "sentence_model": SENTENCE_MODEL_PATH,
             "sentence_labels": SENTENCE_LABELS_PATH,
+            "moving_signs": MOVING_SIGN_DATASET_DIR,
+            "moving_sign_model": MOVING_SIGN_MODEL_PATH,
+            "moving_sign_labels": MOVING_SIGN_LABELS_PATH,
         }
 
     session_id = _session_key(request)
@@ -117,6 +130,9 @@ def workspace_paths(request=None):
         "labels": os.path.join(root, "model", "labels.txt"),
         "sentence_model": os.path.join(root, "model", "sentence_model.npz"),
         "sentence_labels": os.path.join(root, "model", "sentence_labels.json"),
+        "moving_signs": os.path.join(root, "dataset", "moving_signs"),
+        "moving_sign_model": os.path.join(root, "model", "moving_sign_model.npz"),
+        "moving_sign_labels": os.path.join(root, "model", "moving_sign_labels.json"),
     }
 
 
@@ -533,33 +549,49 @@ def clear_transcript():
     return ""
 
 
-def start_sentence_recording(request: gr.Request = None):
-    global _active_sentence_recording
-    session_key = _session_key(request)
+def _start_clip_recording(request, label_kind):
+    global _active_clip_recording
+    owner = (_session_key(request), label_kind)
     with _recording_lock:
-        if _active_sentence_recording not in (None, session_key):
+        if _active_clip_recording not in (None, owner):
             return (
                 {"recording": False, "frames": []},
-                "Another visitor is recording a sentence clip. Please try again shortly.",
+                "Another visitor is recording a clip. Please try again shortly.",
             )
-        _active_sentence_recording = session_key
-    return {"recording": True, "frames": []}, "Recording sentence video…"
+        _active_clip_recording = owner
+    return {"recording": True, "frames": []}, "Recording video clip…"
 
 
-def _release_sentence_recording(request=None):
-    global _active_sentence_recording
+def start_sentence_recording(request: gr.Request = None):
+    return _start_clip_recording(request, "sentence")
+
+
+def start_moving_sign_recording(request: gr.Request = None):
+    return _start_clip_recording(request, "moving_sign")
+
+
+def _release_clip_recording(request=None, label_kind=None):
+    global _active_clip_recording
+    session_key = _session_key(request)
     with _recording_lock:
-        if _active_sentence_recording == _session_key(request):
-            _active_sentence_recording = None
+        if label_kind is None:
+            matches = (
+                isinstance(_active_clip_recording, tuple)
+                and _active_clip_recording[0] == session_key
+            )
+        else:
+            matches = _active_clip_recording == (session_key, label_kind)
+        if matches:
+            _active_clip_recording = None
 
 
-def stream_sentence_frame(frame, recording_state, request: gr.Request = None):
-    global _active_sentence_recording
+def _stream_clip_frame(frame, recording_state, request, label_kind):
+    global _active_clip_recording
     recording_state = recording_state or {"recording": False, "frames": []}
     if not recording_state["recording"] or frame is None:
-        return "Camera ready. Add a transcript, then start recording.", recording_state
+        return "Camera ready. Add a label, then start recording.", recording_state
     with _recording_lock:
-        if _active_sentence_recording != _session_key(request):
+        if _active_clip_recording != (_session_key(request), label_kind):
             recording_state["recording"] = False
             recording_state["frames"] = []
             return "Recording session expired. Start a new recording.", recording_state
@@ -574,8 +606,8 @@ def stream_sentence_frame(frame, recording_state, request: gr.Request = None):
         recording_state["recording"] = False
         recording_state["frames"] = []
         with _recording_lock:
-            if _active_sentence_recording == _session_key(request):
-                _active_sentence_recording = None
+            if _active_clip_recording == (_session_key(request), label_kind):
+                _active_clip_recording = None
         return "Camera frame format not recognized; recording stopped.", recording_state
 
     source_height, source_width = frame.shape[:2]
@@ -583,8 +615,8 @@ def stream_sentence_frame(frame, recording_state, request: gr.Request = None):
         recording_state["recording"] = False
         recording_state["frames"] = []
         with _recording_lock:
-            if _active_sentence_recording == _session_key(request):
-                _active_sentence_recording = None
+            if _active_clip_recording == (_session_key(request), label_kind):
+                _active_clip_recording = None
         return "Camera frame is empty; recording stopped.", recording_state
     target_width, target_height = SENTENCE_CAMERA_SIZE
     scale = min(target_width / source_width, target_height / source_height)
@@ -604,7 +636,15 @@ def stream_sentence_frame(frame, recording_state, request: gr.Request = None):
     )
 
 
-def stop_sentence_recording(recording_state, request: gr.Request = None):
+def stream_sentence_frame(frame, recording_state, request: gr.Request = None):
+    return _stream_clip_frame(frame, recording_state, request, "sentence")
+
+
+def stream_moving_sign_frame(frame, recording_state, request: gr.Request = None):
+    return _stream_clip_frame(frame, recording_state, request, "moving_sign")
+
+
+def _stop_clip_recording(recording_state):
     recording_state = recording_state or {"recording": False, "frames": []}
     recording_state["recording"] = False
     return (
@@ -613,90 +653,124 @@ def stop_sentence_recording(recording_state, request: gr.Request = None):
     )
 
 
-def save_sentence_video(recording_state, sentence, request: gr.Request = None):
+def stop_sentence_recording(recording_state, request: gr.Request = None):
+    return _stop_clip_recording(recording_state)
+
+
+def stop_moving_sign_recording(recording_state, request: gr.Request = None):
+    return _stop_clip_recording(recording_state)
+
+
+def _save_labeled_video(recording_state, label, request, label_kind):
     workspace = workspace_paths(request)
     recording_state = recording_state or {"recording": False, "frames": []}
+    if label_kind == "sentence":
+        dataset_dir = workspace["sentences"]
+        counts = sentence_clip_counts(dataset_dir)
+        persist_clip = persist_sentence_clip
+        label_limit = MAX_SENTENCE_LABELS
+        label_max_length = 160
+        label_type = "sentence"
+        button_ready = can_train_sentence_model
+        rows = sentence_dataset_rows
+        status = sentence_dataset_status_message
+        label_clip_limit = MAX_CLIPS_PER_SENTENCE
+    else:
+        dataset_dir = workspace["moving_signs"]
+        counts = moving_sign_clip_counts(dataset_dir)
+        persist_clip = persist_moving_sign_clip
+        label_limit = MAX_MOVING_SIGN_LABELS
+        label_max_length = 40
+        label_type = "moving sign"
+        button_ready = can_train_moving_sign_model
+        rows = moving_sign_dataset_rows
+        status = moving_sign_dataset_status_message
+        label_clip_limit = MAX_CLIPS_PER_MOVING_SIGN
+
+    def outputs(message, frames):
+        return (
+            message,
+            rows(request),
+            status(request),
+            gr.update(interactive=button_ready(request)),
+            {"recording": False, "frames": frames},
+        )
+
     if recording_state["recording"]:
         return (
             "Stop the recording before saving it.",
-            sentence_dataset_rows(request),
-            sentence_dataset_status_message(request),
-            gr.update(interactive=can_train_sentence_model(request)),
+            rows(request),
+            status(request),
+            gr.update(interactive=button_ready(request)),
             recording_state,
         )
-    existing_counts = sentence_clip_counts(workspace["sentences"])
-    sentence_name = " ".join(sentence.split()) if isinstance(sentence, str) else ""
-    if sentence_name not in existing_counts and len(existing_counts) >= MAX_SENTENCE_LABELS:
-        _release_sentence_recording(request)
-        return (
-            f"Your workspace supports up to {MAX_SENTENCE_LABELS} sentence labels.",
-            sentence_dataset_rows(request),
-            sentence_dataset_status_message(request),
-            gr.update(interactive=can_train_sentence_model(request)),
-            {"recording": False, "frames": []},
+
+    label = " ".join(label.split()) if isinstance(label, str) else ""
+    if not label or len(label) > label_max_length:
+        return outputs(
+            f"Enter a {label_type} label between 1 and {label_max_length} characters.",
+            recording_state["frames"],
         )
-    if existing_counts.get(sentence_name, 0) >= MAX_CLIPS_PER_SENTENCE:
-        _release_sentence_recording(request)
-        return (
-            f"Each sentence can have up to {MAX_CLIPS_PER_SENTENCE} clips.",
-            sentence_dataset_rows(request),
-            sentence_dataset_status_message(request),
-            gr.update(interactive=can_train_sentence_model(request)),
-            {"recording": False, "frames": []},
+    if label not in counts and len(counts) >= label_limit:
+        _release_clip_recording(request, label_kind)
+        return outputs(
+            f"Your workspace supports up to {label_limit} {label_type} labels.",
+            [],
+        )
+    if counts.get(label, 0) >= label_clip_limit:
+        _release_clip_recording(request, label_kind)
+        return outputs(
+            f"Each {label_type} can have up to {label_clip_limit} clips.",
+            [],
         )
     if not _claim_workspace(request, workspace):
-        _release_sentence_recording(request)
-        return (
-            "All 10 temporary workspaces are currently in use. Please try again later.",
-            sentence_dataset_rows(request),
-            sentence_dataset_status_message(request),
-            gr.update(interactive=can_train_sentence_model(request)),
-            {"recording": False, "frames": []},
-        )
+        _release_clip_recording(request, label_kind)
+        return outputs("All 10 temporary workspaces are currently in use. Please try again later.", [])
     try:
-        video_path = persist_sentence_clip(
+        video_path = persist_clip(
             recording_state["frames"],
-            sentence,
-            dataset_dir=workspace["sentences"],
+            label,
+            dataset_dir=dataset_dir,
         )
     except (RuntimeError, OSError, ValueError, cv2.error) as error:
-        return (
-            f"Could not save sentence clip: {error}",
-            sentence_dataset_rows(request),
-            sentence_dataset_status_message(request),
-            gr.update(interactive=can_train_sentence_model(request)),
-            recording_state,
-        )
+        return outputs(f"Could not save {label_type} clip: {error}", recording_state["frames"])
     if getattr(request, "session_hash", None) and _workspace_size(workspace) > MAX_WORKSPACE_BYTES:
         os.remove(video_path)
         annotation_path = os.path.splitext(video_path)[0] + ".json"
         if os.path.isfile(annotation_path):
             os.remove(annotation_path)
-        _release_sentence_recording(request)
-        return (
+        _release_clip_recording(request, label_kind)
+        return outputs(
             "Your private workspace has reached its 50 MB limit. Download or remove "
             "some data before adding more.",
-            sentence_dataset_rows(request),
-            sentence_dataset_status_message(request),
-            gr.update(interactive=can_train_sentence_model(request)),
-            {"recording": False, "frames": []},
+            [],
         )
 
-    _release_sentence_recording(request)
-    return (
-        "Saved this labeled sentence clip in your private workspace.",
-        sentence_dataset_rows(request),
-        sentence_dataset_status_message(request),
-        gr.update(interactive=can_train_sentence_model(request)),
-        {"recording": False, "frames": []},
-    )
+    _release_clip_recording(request, label_kind)
+    return outputs(f"Saved this {label_type} clip in your private workspace.", [])
+
+
+def save_sentence_video(recording_state, sentence, request: gr.Request = None):
+    return _save_labeled_video(recording_state, sentence, request, "sentence")
+
+
+def save_moving_sign_video(recording_state, sign, request: gr.Request = None):
+    return _save_labeled_video(recording_state, sign, request, "moving_sign")
 
 
 def discard_sentence_recording(request: gr.Request = None):
-    _release_sentence_recording(request)
+    _release_clip_recording(request, "sentence")
     return (
         {"recording": False, "frames": []},
-        "Recording discarded. You can start a new clip.",
+        "Clip discarded. You can start a new recording.",
+    )
+
+
+def discard_moving_sign_recording(request: gr.Request = None):
+    _release_clip_recording(request, "moving_sign")
+    return (
+        {"recording": False, "frames": []},
+        "Clip discarded. You can start a new recording.",
     )
 
 
@@ -734,11 +808,55 @@ def can_train_sentence_model(request=None):
     )
 
 
+def moving_sign_dataset_status_message(request=None):
+    counts = moving_sign_clip_counts(workspace_paths(request)["moving_signs"])
+    if not counts:
+        return "No moving-sign clips yet. Record one full gesture per clip and reuse its label."
+    summary = "  \n".join(f"- {sign}: {count} clips" for sign, count in counts.items())
+    return (
+        f"{summary}\n\nEach moving sign needs at least "
+        f"{MINIMUM_CLIPS_PER_MOVING_SIGN} clips. The model learns only these labels."
+    )
+
+
+def moving_sign_dataset_rows(request=None):
+    rows = []
+    for sign, count in moving_sign_clip_counts(
+        workspace_paths(request)["moving_signs"]
+    ).items():
+        progress = (
+            "Ready"
+            if count >= MINIMUM_CLIPS_PER_MOVING_SIGN
+            else f"Add {MINIMUM_CLIPS_PER_MOVING_SIGN - count} more"
+        )
+        rows.append([sign, count, MINIMUM_CLIPS_PER_MOVING_SIGN, progress])
+    return rows
+
+
+def can_train_moving_sign_model(request=None):
+    counts = moving_sign_clip_counts(
+        workspace_paths(request)["moving_signs"]
+    ).values()
+    counts = [count for count in counts if count > 0]
+    return (
+        len(counts) >= 2
+        and all(count >= MINIMUM_CLIPS_PER_MOVING_SIGN for count in counts)
+    )
+
+
 def refresh_sentence_dataset(request: gr.Request = None):
     return (
         sentence_dataset_status_message(request),
         sentence_dataset_rows(request),
         gr.update(interactive=can_train_sentence_model(request)),
+    )
+
+
+def refresh_moving_sign_dataset(request: gr.Request = None):
+    return (
+        moving_sign_dataset_status_message(request),
+        moving_sign_dataset_rows(request),
+        gr.update(interactive=can_train_moving_sign_model(request)),
     )
 
 
@@ -779,6 +897,43 @@ def train_dashboard_sentence_model(request: gr.Request = None):
     )
 
 
+def train_dashboard_moving_sign_model(request: gr.Request = None):
+    if not _training_lock.acquire(blocking=False):
+        return (
+            "Another visitor is training a model right now. Please try again shortly.",
+            moving_sign_dataset_rows(request),
+            moving_sign_dataset_status_message(request),
+            gr.update(interactive=can_train_moving_sign_model(request)),
+        )
+    workspace = workspace_paths(request)
+    try:
+        labels, validation_accuracy = train_moving_sign_model(
+            dataset_dir=workspace["moving_signs"],
+            model_path=workspace["moving_sign_model"],
+            labels_path=workspace["moving_sign_labels"],
+        )
+    except (RuntimeError, OSError, ValueError, cv2.error) as error:
+        return (
+            f"Moving-sign model not trained: {error}",
+            moving_sign_dataset_rows(request),
+            moving_sign_dataset_status_message(request),
+            gr.update(interactive=can_train_moving_sign_model(request)),
+        )
+    finally:
+        _training_lock.release()
+    session_key = _session_key(request)
+    with _engine_lock:
+        _moving_sign_engines.pop(session_key, None)
+    return (
+        f"Moving-sign model trained for {len(labels)} labels. "
+        f"Approximate validation accuracy: {validation_accuracy:.0%}. "
+        "Similarity scores are approximate and the model recognizes only these trained signs.",
+        moving_sign_dataset_rows(request),
+        moving_sign_dataset_status_message(request),
+        gr.update(interactive=can_train_moving_sign_model(request)),
+    )
+
+
 def load_sentence_engine(request=None):
     session_key = _session_key(request)
     workspace = workspace_paths(request)
@@ -805,15 +960,41 @@ def load_sentence_engine(request=None):
         return _sentence_engines[session_key]
 
 
-def predict_sentence_clip(recording_state, speech_enabled, request: gr.Request = None):
+def load_moving_sign_engine(request=None):
+    session_key = _session_key(request)
+    workspace = workspace_paths(request)
+    with _engine_lock:
+        if session_key in _moving_sign_engines:
+            return _moving_sign_engines[session_key]
+        model_path = workspace["moving_sign_model"]
+        labels_path = workspace["moving_sign_labels"]
+        if not os.path.isfile(model_path) or os.path.getsize(model_path) == 0:
+            raise RuntimeError("Train the moving-sign model first in Training & progress.")
+        if not os.path.isfile(labels_path):
+            raise RuntimeError("Moving-sign labels are missing. Train the model again.")
+
+        with open(labels_path, "r", encoding="utf-8") as labels_file:
+            labels = json.load(labels_file)
+        if not isinstance(labels, list) or not labels or not all(
+            isinstance(item, str) for item in labels
+        ):
+            raise RuntimeError("Moving-sign labels are invalid. Train the model again.")
+        model, model_labels = PrototypeClassifier.load(model_path)
+        if model_labels != labels:
+            raise RuntimeError("Moving-sign model output does not match labels.")
+        _moving_sign_engines[session_key] = model, labels
+        return _moving_sign_engines[session_key]
+
+
+def _predict_sequence_clip(recording_state, speech_enabled, request, engine_loader, label_type):
     recording_state = recording_state or {"recording": False, "frames": []}
     if recording_state["recording"]:
         return "Stop the recording before testing this clip."
     if len(recording_state["frames"]) < 2:
-        return "Record a sentence video first."
+        return f"Record a {label_type} clip first."
 
     try:
-        model, labels = load_sentence_engine(request)
+        model, labels = engine_loader(request)
         detector = HandDetector(max_hands=2, detection_confidence=0.5)
         try:
             sequence = []
@@ -835,20 +1016,40 @@ def predict_sentence_clip(recording_state, speech_enabled, request: gr.Request =
             verbose=0,
         )[0]
         if len(probabilities) != len(labels):
-            raise RuntimeError("Sentence model output does not match its saved labels.")
+            raise RuntimeError(f"The {label_type} model output does not match its labels.")
         label_index = int(np.argmax(probabilities))
         confidence = float(probabilities[label_index])
-        sentence = labels[label_index]
+        label = labels[label_index]
         if speech_enabled and confidence >= 0.6:
-            speak(sentence)
+            speak(label)
         speech_status = (
             "Speech played." if speech_enabled and confidence >= 0.6
             else "Low confidence; speech skipped." if speech_enabled
             else "Speech is off."
         )
-        return f"{sentence}\nConfidence: {confidence:.0%}\n{speech_status}"
+        return f"{label}\nConfidence: {confidence:.0%}\n{speech_status}"
     except (RuntimeError, OSError, ValueError, AttributeError, IndexError, cv2.error) as error:
-        return f"Could not recognize this sentence clip: {error}"
+        return f"Could not recognize this {label_type} clip: {error}"
+
+
+def predict_sentence_clip(recording_state, speech_enabled, request: gr.Request = None):
+    return _predict_sequence_clip(
+        recording_state,
+        speech_enabled,
+        request,
+        load_sentence_engine,
+        "sentence",
+    )
+
+
+def predict_moving_sign_clip(recording_state, speech_enabled, request: gr.Request = None):
+    return _predict_sequence_clip(
+        recording_state,
+        speech_enabled,
+        request,
+        load_moving_sign_engine,
+        "moving sign",
+    )
 
 
 def train_dashboard_model(request: gr.Request = None):
@@ -933,6 +1134,9 @@ def refresh_workspace(request: gr.Request = None):
         dataset_status_message(request),
         dataset_rows(request),
         gr.update(interactive=can_train_model(request)),
+        moving_sign_dataset_status_message(request),
+        moving_sign_dataset_rows(request),
+        gr.update(interactive=can_train_moving_sign_model(request)),
         sentence_dataset_status_message(request),
         sentence_dataset_rows(request),
         gr.update(interactive=can_train_sentence_model(request)),
@@ -956,9 +1160,12 @@ def export_workspace(request: gr.Request = None):
             )
             for key, archive_root in (
                 ("dataset", "dataset/signs"),
+                ("moving_signs", "dataset/moving_signs"),
                 ("sentences", "dataset/sentences"),
                 ("model", "model/gesture_model.npz"),
                 ("labels", "model/labels.txt"),
+                ("moving_sign_model", "model/moving_sign_model.npz"),
+                ("moving_sign_labels", "model/moving_sign_labels.json"),
                 ("sentence_model", "model/sentence_model.npz"),
                 ("sentence_labels", "model/sentence_labels.json"),
             ):
@@ -980,7 +1187,7 @@ def export_workspace(request: gr.Request = None):
 
 
 def cleanup_workspace(request: gr.Request = None):
-    global _active_sentence_recording
+    global _active_clip_recording
     session_hash = getattr(request, "session_hash", None)
     if not session_hash:
         return
@@ -990,9 +1197,13 @@ def cleanup_workspace(request: gr.Request = None):
         _engines.pop(session_key, None)
         _engine_errors.pop(session_key, None)
         _sentence_engines.pop(session_key, None)
+        _moving_sign_engines.pop(session_key, None)
     with _recording_lock:
-        if _active_sentence_recording == session_key:
-            _active_sentence_recording = None
+        if (
+            isinstance(_active_clip_recording, tuple)
+            and _active_clip_recording[0] == session_key
+        ):
+            _active_clip_recording = None
     with _workspace_lock:
         if os.path.isdir(workspace["root"]):
             shutil.rmtree(workspace["root"])
@@ -1160,9 +1371,9 @@ def build_dashboard():
                         )
                         clear_button = gr.Button("Clear text")
                         gr.Markdown(
-                            "This tab recognizes trained static hand poses. Use Sentence video "
-                            "lab for experimental, stopped-clip classification; neither mode "
-                            "translates unrestricted ISL."
+                            "This tab recognizes trained static hand poses. Use Moving signs "
+                            "lab for one-word signs with motion, or Sentence video lab for "
+                            "experimental sentence clips. Neither mode translates unrestricted ISL."
                         )
                         recognition_state = gr.State(
                             {"candidate": None, "candidate_frames": 0, "last_committed": None}
@@ -1256,6 +1467,85 @@ def build_dashboard():
                     concurrency_limit=1,
                 )
 
+            with gr.Tab("Moving signs lab"):
+                gr.Markdown(
+                    "## Train signs that move\n"
+                    "Record one moving sign per clip, such as a wave or a gesture with a "
+                    "clear hand path. Reuse the exact same label for every example and vary "
+                    "the signer, speed, and starting position when possible. This is separate "
+                    "from both static-pose training and complete-sentence clips."
+                )
+                with gr.Row():
+                    with gr.Column(scale=6):
+                        moving_sign_camera = gr.Image(
+                            label="Camera for moving-sign clips",
+                            sources=["webcam"],
+                            type="numpy",
+                            streaming=True,
+                            height=360,
+                        )
+                    with gr.Column(scale=5):
+                        moving_sign_label = gr.Textbox(
+                            label="Moving-sign label",
+                            placeholder="wave",
+                            info="Enter a short word or phrase; use the same label for every clip.",
+                        )
+                        with gr.Row():
+                            start_moving_sign_button = gr.Button(
+                                "Start recording", variant="primary"
+                            )
+                            stop_moving_sign_button = gr.Button("Stop recording")
+                            discard_moving_sign_button = gr.Button("Discard clip")
+                        save_moving_sign_button = gr.Button("Save moving-sign clip")
+                        moving_sign_speech_enabled = gr.Checkbox(
+                            label="Speak the predicted label",
+                            value=False,
+                        )
+                        test_moving_sign_button = gr.Button("Test recorded clip")
+                        moving_sign_prediction = gr.Textbox(
+                            label="Moving-sign prediction",
+                            lines=3,
+                            interactive=False,
+                            placeholder="Stop a clip, then test it after training.",
+                        )
+                moving_sign_capture_status = gr.Textbox(
+                    label="Recording status",
+                    value="Allow camera access to record a moving sign.",
+                    interactive=False,
+                )
+                moving_sign_recording_state = gr.State(
+                    {"recording": False, "frames": []}
+                )
+                moving_sign_camera.stream(
+                    stream_moving_sign_frame,
+                    inputs=[moving_sign_camera, moving_sign_recording_state],
+                    outputs=[moving_sign_capture_status, moving_sign_recording_state],
+                    stream_every=0.1,
+                    concurrency_limit=1,
+                )
+                start_moving_sign_button.click(
+                    start_moving_sign_recording,
+                    outputs=[moving_sign_recording_state, moving_sign_capture_status],
+                    concurrency_limit=1,
+                )
+                stop_moving_sign_button.click(
+                    stop_moving_sign_recording,
+                    inputs=[moving_sign_recording_state],
+                    outputs=[moving_sign_capture_status, moving_sign_recording_state],
+                    concurrency_limit=1,
+                )
+                discard_moving_sign_button.click(
+                    discard_moving_sign_recording,
+                    outputs=[moving_sign_recording_state, moving_sign_capture_status],
+                    concurrency_limit=1,
+                )
+                test_moving_sign_button.click(
+                    predict_moving_sign_clip,
+                    inputs=[moving_sign_recording_state, moving_sign_speech_enabled],
+                    outputs=moving_sign_prediction,
+                    concurrency_limit=1,
+                )
+
             with gr.Tab("Build your dataset"):
                 gr.Markdown("## Add labeled sign examples")
                 gr.Markdown(
@@ -1312,6 +1602,39 @@ def build_dashboard():
                     lines=3,
                     interactive=False,
                 )
+                gr.Markdown("## Moving-sign video model")
+                gr.Markdown(
+                    f"Use the Moving signs lab to record complete gesture clips. "
+                    f"Training needs {MINIMUM_CLIPS_PER_MOVING_SIGN} clips for each of at "
+                    "least two moving-sign labels. This model is separate from the static "
+                    "pose model and sentence clip model."
+                )
+                moving_sign_dataset_status = gr.Markdown(
+                    "Your private moving-sign clips will appear here."
+                )
+                moving_sign_sample_table = gr.Dataframe(
+                    headers=["Moving sign", "Clips", "Minimum", "Progress"],
+                    datatype=["str", "number", "number", "str"],
+                    value=[],
+                    interactive=False,
+                    wrap=True,
+                )
+                with gr.Row():
+                    refresh_moving_sign_button = gr.Button("Refresh moving-sign clips")
+                    moving_sign_train_button = gr.Button(
+                        "Train moving-sign model",
+                        variant="primary",
+                        interactive=False,
+                    )
+                moving_sign_training_status = gr.Textbox(
+                    label="Moving-sign training result",
+                    value=(
+                        f"Collect {MINIMUM_CLIPS_PER_MOVING_SIGN} clips for each of at "
+                        "least two moving signs."
+                    ),
+                    lines=3,
+                    interactive=False,
+                )
                 gr.Markdown("## Experimental sentence clip model")
                 gr.Markdown(
                     f"Use the Sentence video lab to record complete clips with exact transcripts. "
@@ -1337,7 +1660,10 @@ def build_dashboard():
                     )
                 sentence_training_status = gr.Textbox(
                     label="Sentence model training result",
-                    value="Collect at least 20 clips for each of two sentence labels.",
+                    value=(
+                        f"Collect {MINIMUM_CLIPS_PER_SENTENCE} clips for each of at "
+                        "least two sentence labels."
+                    ),
                     interactive=False,
                 )
                 export_button = gr.Button("Download my private workspace")
@@ -1402,6 +1728,36 @@ def build_dashboard():
             ],
             concurrency_limit=1,
         )
+        save_moving_sign_button.click(
+            save_moving_sign_video,
+            inputs=[moving_sign_recording_state, moving_sign_label],
+            outputs=[
+                moving_sign_capture_status,
+                moving_sign_sample_table,
+                moving_sign_dataset_status,
+                moving_sign_train_button,
+                moving_sign_recording_state,
+            ],
+            concurrency_limit=1,
+        )
+        refresh_moving_sign_button.click(
+            refresh_moving_sign_dataset,
+            outputs=[
+                moving_sign_dataset_status,
+                moving_sign_sample_table,
+                moving_sign_train_button,
+            ],
+        )
+        moving_sign_train_button.click(
+            train_dashboard_moving_sign_model,
+            outputs=[
+                moving_sign_training_status,
+                moving_sign_sample_table,
+                moving_sign_dataset_status,
+                moving_sign_train_button,
+            ],
+            concurrency_limit=1,
+        )
         export_button.click(
             export_workspace,
             outputs=export_file,
@@ -1413,6 +1769,9 @@ def build_dashboard():
                 dataset_status,
                 sample_table,
                 train_button,
+                moving_sign_dataset_status,
+                moving_sign_sample_table,
+                moving_sign_train_button,
                 sentence_dataset_status,
                 sentence_sample_table,
                 sentence_train_button,

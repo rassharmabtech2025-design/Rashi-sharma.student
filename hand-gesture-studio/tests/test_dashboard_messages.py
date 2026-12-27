@@ -30,6 +30,9 @@ class DashboardMessageTests(unittest.TestCase):
         self.assertIn("train_dashboard_model", config_text)
         self.assertIn("save_sentence_video", config_text)
         self.assertIn("train_dashboard_sentence_model", config_text)
+        self.assertIn("save_moving_sign_video", config_text)
+        self.assertIn("train_dashboard_moving_sign_model", config_text)
+        self.assertIn("Moving signs lab", config_text)
         self.assertIn("Download my private workspace", config_text)
         self.assertIn("temporary dataset and models", config_text)
 
@@ -218,6 +221,41 @@ class DashboardMessageTests(unittest.TestCase):
                         dashboard.workspace_paths(request_b)["sentences"]
                     ),
                     {},
+                )
+                dashboard.cleanup_workspace(request_a)
+                dashboard.cleanup_workspace(request_b)
+
+    def test_moving_sign_clip_save_uses_a_separate_private_workspace(self):
+        with tempfile.TemporaryDirectory() as directory:
+            request_a = SimpleNamespace(session_hash="moving-a")
+            request_b = SimpleNamespace(session_hash="moving-b")
+            frames = [
+                np.full((32, 32, 3), value, dtype=np.uint8)
+                for value in (0, 100, 200)
+            ]
+            with patch.object(dashboard, "SESSION_ROOT", directory):
+                result = dashboard.save_moving_sign_video(
+                    {"recording": False, "frames": frames},
+                    "wave",
+                    request_a,
+                )
+
+                self.assertIn("moving sign", result[0])
+                self.assertEqual(
+                    dashboard.moving_sign_clip_counts(
+                        dashboard.workspace_paths(request_a)["moving_signs"]
+                    ),
+                    {"wave": 1},
+                )
+                self.assertEqual(
+                    dashboard.moving_sign_clip_counts(
+                        dashboard.workspace_paths(request_b)["moving_signs"]
+                    ),
+                    {},
+                )
+                self.assertNotEqual(
+                    dashboard.workspace_paths(request_a)["moving_sign_model"],
+                    dashboard.workspace_paths(request_b)["moving_sign_model"],
                 )
                 dashboard.cleanup_workspace(request_a)
                 dashboard.cleanup_workspace(request_b)
