@@ -1,46 +1,59 @@
 # Hand Gesture Studio
 
-This project includes a read-only, mobile-friendly Gradio demo for the trained
-static hand-gesture classifier. The hosted entry point (`mobile_app.py`) loads
-the existing Keras `.h5` weights with NumPy and does not need TensorFlow at
-runtime.
+Hand Gesture Studio is a mobile-friendly Gradio dashboard for collecting static
+hand-sign photos, training a personal classifier, and trying live recognition.
+It also includes an experimental sentence-video lab for classifying a closed
+set of recorded sentence labels.
 
 ## Deploy on Render
 
-1. Upload the app files into `hand-gesture-studio/` in a **public GitHub
-   repository**, and put `render.yaml` at the repository root. The Blueprint
-   configures the free Python web service to run from the app folder.
-2. In Render, choose **New → Blueprint**, connect that GitHub repository, and
+1. Keep the app files in `hand-gesture-studio/` and `render.yaml` at the
+   repository root.
+2. In Render, choose **New → Blueprint**, connect the GitHub repository, and
    apply the Blueprint.
-3. Wait for the first deploy to finish. Render will show the public
-   `https://<service-name>.onrender.com` URL. Open it in Android Chrome and
-   allow camera access.
-4. Share that HTTPS URL with others. On Render's free plan, an idle service
-   sleeps and may take about a minute to wake for the next visitor.
+3. Wait for the deploy to finish, then open the HTTPS service URL on a phone or
+   computer and allow camera access.
 
-Render's free web service has 512 MB of RAM. The lightweight demo avoids
-TensorFlow, but if Render reports out-of-memory restarts, select a larger
-compute plan in the Render dashboard.
+The Blueprint uses Render's free web-service plan and starts `dashboard.py`.
+Free services can sleep when idle and may take time to wake up. This project
+uses lightweight NumPy landmark-prototype classifiers instead of TensorFlow to
+reduce training memory. Static training needs at least 20 usable photos for
+each of two or more signs. Sentence training needs at least 8 clips for each of
+two or more transcripts. Training is serialized so only one visitor trains at
+a time; Render free-plan CPU or time limits may still make large sentence
+datasets slow.
 
-Upload these files into `hand-gesture-studio/`:
+## Privacy and workspace behavior
 
-- `.python-version`
-- `README.md`
-- `mobile_app.py`
-- `hand_detection.py`
-- `requirements-mobile.txt`
+- Each Gradio browser session gets a separate, opaque workspace for its photos,
+  video clips, and model files. One visitor's dashboard does not show another
+  visitor's workspace.
+- Camera images and clips are sent to the hosted service for hand-landmark
+  extraction and training. Do not record people without their consent.
+- Workspaces are temporary. They are deleted when the browser session unloads
+  or the hosted service restarts; they are not accounts or persistent cloud
+  storage. Use **Download my private workspace** before leaving to keep your
+  dataset and trained files.
+- The service allows up to 10 active workspaces, with a 50 MB limit per
+  workspace, 12 static labels (200 photos each), and 8 sentence labels (40
+  clips each). Only one sentence recording buffer is accepted at a time to
+  limit memory use.
+- Session isolation protects normal visitors from seeing each other's files;
+  it is not user authentication, encrypted storage, or a guarantee against
+  access by the hosting provider.
 
-Also upload these files, preserving the `model/` folder:
+The lightweight classifier compares normalized hand-landmark features with
+per-label prototypes. Its similarity score is approximate, not a calibrated
+probability, and may be less accurate than the original neural-network model.
+The sentence-video classifier is experimental: it only classifies the exact
+sentence labels recorded for training. Neither mode translates unrestricted
+Indian Sign Language (ISL) or understands full ISL grammar.
 
-- `model/gesture_model.h5`
-- `model/labels.txt`
-- `model/hand_landmarker.task`
+## Model files
 
-Upload `render.yaml` to the repository root, alongside the existing site files.
+The `model/` directory contains the public demo's existing static model,
+hand-landmarker asset, and labels. It can be used as a starting demo before a
+visitor trains a personal model. The personal models created in hosted
+sessions are not written back to these shared repository files.
 
-Do **not** upload `dataset/`; the captured training photos are not required
-for recognition. A public GitHub repository makes its source and model files
-public as well.
-
-The hosted demo only recognizes the signs saved in the trained model. It does
-not offer dataset uploads or model-training controls.
+Do not upload captured `dataset/` photos or videos to a public repository.
